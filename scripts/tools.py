@@ -124,3 +124,122 @@ def find_stops(origin, destination, categories, max_distance_m=3000,
         "stops_found": len(stops),
         "stops": stops[:max_results],
     }
+
+
+
+# ---------------------------------------------------------------------------
+# Errand planner: several errands on one drive
+# ---------------------------------------------------------------------------
+import heapq
+import itertools
+
+
+def get_duration_table(points, avoid_tolls=False):
+    """Ask OSRM for a table of driving times (seconds) between every pair of points."""
+    coords = ";".join(f"{lon},{lat}" for lon, lat in points)
+    params = {"annotations": "duration"}
+    if avoid_tolls:
+        params["exclude"] = "toll"
+    resp = requests.get(f"{OSRM_URL}/table/v1/driving/{coords}", params=params, timeout=60)
+    resp.raise_for_status()
+    return resp.json()["durations"]
+
+
+def plan_errands(origin, destination, errands, candidates_per_errand=5,
+                 max_distance_m=3000, avoid_tolls=False, min_confidence=0.5):
+    """Plan several errands on one drive.
+
+    errands: a list of errands, where each errand is a list of acceptable
+    categories, e.g. [["butcher_shop"], ["pharmacy"], ["gas_station"]].
+    Picks one place for each errand, and the stop order that adds the least
+    driving time. Returns the best plan and up to two alternatives.
+    """
+    if len(errands) > 5:
+        return {"error": "Too many errands (maximum is 5)"}
+
+    start = geocode(origin)
+    if start is None:
+        return {"error": f"Could not find place: {origin}"}
+    end = geocode(destination)
+    if end is None:
+        return {"error": f"Could not find place: {destination}"}
+
+    # 1. Candidates for each errand (reusing find_stops)
+    points = [(start["lon"], start["lat"]), (end["lon"], end["lat"])]
+    errand_points = []   # for each errand: the indexes of its candidates in `points`
+    lookup = {}          # point index -> (errand, stop details)
+    not_found = []
+    for cats in errands:
+        res = find_stops(origin, destination, cats, max_distance_m=max_distance_m,
+                         avoid_tolls=avoid_tolls, min_confidence=min_confidence,
+                         max_results=candidates_per_errand)
+        if "error" in res:
+            return res
+        if not res["stops"]:
+            not_found.append(cats)
+            continue
+        idxs = []
+        for s in res["stops"]:
+            points.append((s["lon"], s["lat"]))
+            idxs.append(len(points) - 1)
+            lookup[len(points) - 1] = (cats, s)
+        errand_points.append(idxs)
+
+    if not errand_points:
+        return {"error": "No places found for any of the errands", "not_found": not_found}
+
+    # 2. One OSRM request: driving time between every pair of points
+    table = get_duration_table(points, avoid_tolls)
+
+    def t(i, j):
+        v = table[i][j]
+        return float("inf") if v is None else v
+
+    direct = t(0, 1)
+
+    # 3. For every choice of places, find its best stop order.
+    #    Plans that visit the same locations count as one plan.
+    def location_key(choice):
+        return frozenset((round(points[i][0], 4), round(points[i][1], 4)) for i in choice)
+
+    best_by_places = {}
+    checked = 0
+    for choice in itertools.product(*errand_points):
+        key = location_key(choice)
+        for order in itertools.permutations(choice):
+            checked += 1
+            seq = (0,) + order + (1,)
+            total = sum(t(seq[k], seq[k + 1]) for k in range(len(seq) - 1))
+            if key not in best_by_places or total < best_by_places[key][0]:
+                best_by_places[key] = (total, order)
+
+    best = heapq.nsmallest(3, best_by_places.values(), key=lambda p: p[0])
+    # 4. Turn the best plans into readable results
+    def describe(total, order):
+        stops = []
+        for idx in order:
+            cats, s = lookup[idx]
+            stops.append({
+                "errand": cats,
+                "name": s["name"],
+                "category": s["category"],
+                "address": s["address"],
+                "phone": s["phone"],
+                "confidence": s["confidence"],
+            })
+        return {
+            "total_min": round(total / 60),
+            "extra_min": round((total - direct) / 60, 1),
+            "stops_in_order": stops,
+        }
+
+    plans = [describe(total, order) for total, order in best]
+    return {
+        "origin": start["name"],
+        "destination": end["name"],
+        "direct_min": round(direct / 60),
+        "best_plan": plans[0],
+        "alternatives": plans[1:],
+        "not_found": not_found,
+        "combinations_checked": checked,
+    }
